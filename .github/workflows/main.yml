@@ -1,0 +1,215 @@
+
+name: Build REDLINE for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'optimax-game-center-windows-project*.zip'
+      - '.github/workflows/main.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/electron-userland/builder:wine
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Find and extract REDLINE ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import glob
+          import json
+          import os
+          import pathlib
+          import re
+          import zipfile
+          import shutil
+
+          candidates = glob.glob(
+              "optimax-game-center-windows-project*.zip"
+          )
+
+          print(f"ZIPs encontrados: {len(candidates)}")
+
+          valid = []
+
+          for archive_path in candidates:
+              try:
+                  with zipfile.ZipFile(archive_path) as archive:
+                      for member in archive.namelist():
+                          if pathlib.PurePosixPath(member).name != "package.json":
+                              continue
+
+                          try:
+                              manifest = json.loads(archive.read(member))
+                          except Exception:
+                              continue
+
+                          scripts = manifest.get("scripts") or {}
+
+                          if (
+                              manifest.get("name") == "redline-performance"
+                              and manifest.get("main") == "electron/main.cjs"
+                              and scripts.get("dist:win")
+                          ):
+                              version_text = str(
+                                  manifest.get("version", "0.0.0")
+                              )
+
+                              version = tuple(
+                                  int(x) for x in re.findall(r"\d+", version_text)
+                              )
+
+                              suffix_match = re.search(
+                                  r"\((\d+)\)\.zip$", archive_path, re.I
+                              )
+
+                              suffix = (
+                                  int(suffix_match.group(1))
+                                  if suffix_match else 0
+                              )
+
+                              canonical = (
+                                  archive_path.lower()
+                                  == "optimax-game-center-windows-project.zip"
+                              )
+
+                              valid.append((
+                                  version,
+                                  canonical,
+                                  suffix,
+                                  os.path.getmtime(archive_path),
+                                  archive_path,
+                                  member
+                              ))
+
+                              print(
+                                  f"REDLINE encontrado: v{version_text}"
+                              )
+                              break
+
+              except zipfile.BadZipFile:
+                  print(f"ZIP invalido: {archive_path}")
+
+          if not valid:
+              raise SystemExit(
+                  "Nenhum ZIP contem um projeto REDLINE valido."
+              )
+
+          selected = max(
+              valid,
+              key=lambda item: (
+                  item[0], item[1], item[2], item[3]
+              )
+          )
+
+          _, _, _, _, archive_path, package_member = selected
+
+          print(f"ZIP selecionado: {archive_path}")
+
+          destination = pathlib.Path("build-src").resolve()
+
+          if destination.exists():
+              shutil.rmtree(destination)
+
+          destination.mkdir(parents=True)
+
+          with zipfile.ZipFile(archive_path) as archive:
+              for member in archive.infolist():
+                  path = pathlib.PurePosixPath(member.filename)
+
+                  if path.is_absolute() or ".." in path.parts:
+                      raise SystemExit(
+                          f"Caminho inseguro: {member.filename}"
+                      )
+
+              archive.extractall(destination)
+
+          project_dir = (
+              destination /
+              pathlib.PurePosixPath(package_member).parent
+          ).resolve()
+
+          manifest_path = project_dir / "package.json"
+
+          if not manifest_path.is_file():
+              raise SystemExit("package.json nao encontrado.")
+
+          with manifest_path.open(encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          print(
+              f"Projeto validado: {manifest['name']} "
+              f"v{manifest.get('version')}"
+          )
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"REDLINE_PROJECT_DIR={project_dir}\n")
+          PY
+
+      - name: Verify Wine and Node
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          wine --version
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$REDLINE_PROJECT_DIR"
+          npm install --no-audit --no-fund
+
+      - name: Verify Framer Motion
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$REDLINE_PROJECT_DIR"
+          npm ls framer-motion motion-dom motion-utils
+
+      - name: Run tests and build Windows EXE
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$REDLINE_PROJECT_DIR"
+          npm run dist:win
+
+      - name: Verify generated EXE
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$REDLINE_PROJECT_DIR/release"
+
+          find "$REDLINE_PROJECT_DIR/release" \
+            -maxdepth 1 -type f -iname '*.exe' \
+            -print -quit | grep -q .
+
+          echo "EXE encontrado com sucesso."
+
+      - name: Upload REDLINE
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-Windows
+          path: build-src/**/release/*.exe
+          if-no-files-found: error
+          retention-days: 14
